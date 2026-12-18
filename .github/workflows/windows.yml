@@ -37,8 +37,12 @@ jobs:
         run: cargo build --release --locked
 
       - name: Package portable Windows app
+        id: package
         shell: pwsh
         run: |
+          $version = (Get-Item target/release/printerino.exe).VersionInfo.ProductVersion
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Missing or invalid executable version" }
+          "version=$version" >> $env:GITHUB_OUTPUT
           New-Item -ItemType Directory -Path dist/fonts -Force
           Copy-Item target/release/printerino.exe, LICENSE, NOTICE, README.md, dependencias.txt dist/
           Copy-Item fonts/*-OFL.txt dist/fonts/
@@ -47,6 +51,6 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: Printerino-Windows-x64
+          name: Printerino-${{ steps.package.outputs.version }}-Windows-x64
           path: dist/
           if-no-files-found: error

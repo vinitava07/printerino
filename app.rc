@@ -1,1 +1,23 @@
 101 ICON "assets/app.ico"
+
+1 VERSIONINFO
+FILEVERSION PRINTERINO_VERSION
+PRODUCTVERSION PRINTERINO_VERSION
+FILEOS 0x00040004
+FILETYPE 1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "FileDescription", "Printerino"
+            VALUE "FileVersion", PRINTERINO_VERSION_TEXT
+            VALUE "ProductName", "Printerino"
+            VALUE "ProductVersion", PRINTERINO_VERSION_TEXT
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

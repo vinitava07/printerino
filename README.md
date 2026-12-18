@@ -17,7 +17,7 @@ Cancelling the save dialog returns to the editor.
 ## Download and startup
 
 Open [Windows build](https://github.com/vinitava07/printerino/actions/workflows/windows.yml),
-select a successful run and download **Printerino-Windows-x64** under Artifacts.
+select a successful run and download the versioned Windows x64 artifact under Artifacts.
 Extract the ZIP to a permanent folder before launching printerino.exe.
 The archive includes a SHA-256 checksum for the executable.
 
