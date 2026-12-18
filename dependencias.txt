@@ -1,0 +1,36 @@
+﻿adler2 v2.0.1 0BSD OR MIT OR Apache-2.0
+arboard v3.7.0 MIT OR Apache-2.0
+autocfg v1.5.2 Apache-2.0 OR MIT
+bitflags v1.3.2 MIT/Apache-2.0
+bitflags v2.13.2 MIT OR Apache-2.0
+bytemuck v1.25.2 Zlib OR Apache-2.0 OR MIT
+byteorder-lite v0.1.0 Unlicense OR MIT
+cfg-if v1.0.5 MIT OR Apache-2.0
+clipboard-win v5.5.0 BSL-1.0
+crc32fast v1.5.6 MIT OR Apache-2.0
+crc32fast v1.5.6 MIT OR Apache-2.0 (*)
+error-code v3.4.0 BSL-1.0
+fdeflate v0.3.7 MIT OR Apache-2.0
+fdeflate v0.3.7 MIT OR Apache-2.0 (*)
+flate2 v1.1.11 MIT OR Apache-2.0
+flate2 v1.1.11 MIT OR Apache-2.0 (*)
+image v0.25.10 MIT OR Apache-2.0
+log v0.4.35 MIT OR Apache-2.0
+miniz_oxide v0.8.9 MIT OR Zlib OR Apache-2.0
+miniz_oxide v0.8.9 MIT OR Zlib OR Apache-2.0 (*)
+miniz_oxide v0.9.1 MIT OR Zlib OR Apache-2.0
+moxcms v0.8.2 BSD-3-Clause OR Apache-2.0
+num-traits v0.2.19 MIT OR Apache-2.0
+num-traits v0.2.19 MIT OR Apache-2.0 (*)
+png v0.17.16 MIT OR Apache-2.0
+png v0.18.1 MIT OR Apache-2.0
+pxfm v0.2.2 BSD-3-Clause OR Apache-2.0
+raw-window-handle v0.6.2 MIT OR Apache-2.0 OR Zlib
+rfd v0.15.4 MIT
+simd-adler32 v0.3.10 MIT
+windows_x86_64_gnu v0.52.6 MIT OR Apache-2.0
+windows-link v0.2.1 MIT OR Apache-2.0
+windows-sys v0.59.0 MIT OR Apache-2.0
+windows-sys v0.59.0 MIT OR Apache-2.0 (*)
+windows-sys v0.61.2 MIT OR Apache-2.0
+windows-targets v0.52.6 MIT OR Apache-2.0
