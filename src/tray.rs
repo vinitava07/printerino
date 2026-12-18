@@ -66,6 +66,10 @@ impl Tray {
         AppendMenuW(menu,MF_STRING,1,wide("Capture area").as_ptr());
         if !self.registered {AppendMenuW(menu,MF_STRING,2,wide("Retry Print Screen").as_ptr());}
         AppendMenuW(menu,MF_SEPARATOR,0,null_mut());
+        let startup = startup::enabled();
+        let checked = if matches!(startup, Ok(true)) { MF_CHECKED } else { 0 };
+        AppendMenuW(menu,MF_STRING | checked,4,wide("Start with Windows").as_ptr());
+        AppendMenuW(menu,MF_SEPARATOR,0,null_mut());
         AppendMenuW(menu,MF_STRING,3,wide("Quit Printerino").as_ptr());
         let mut pos=zeroed();
         GetCursorPos(&mut pos);
@@ -81,6 +85,9 @@ impl Tray {
                 if !self.registered {self.warn();}
             }
             3=>PostQuitMessage(0),
+            4=>if let Err(err)=startup.and_then(|enabled| startup::set(!enabled)) {
+                show_error(err.into());
+            },
             _=>{}
         }
     }

@@ -3,16 +3,31 @@
 > cansei do lightshot
 
 A local screenshot editor for Windows 10 (1703 or newer) and Windows 11.
-Launch target/release/printerino.exe once. Printerino stays in the Windows system tray.
+Launch printerino.exe once. Printerino stays in the Windows system tray.
 Press Print Screen or click the tray icon to capture, then drag to select a region.
 Right-click the tray icon for Capture area or Quit Printerino. If the shortcut
 is unavailable, close conflicting tools and use Retry Print Screen. Launching the
 executable again requests a capture from the running instance.
-The app does not enable automatic startup. It captures only on request.
+Startup is off by default. Printerino captures only on request.
 Click the overlapping pages icon to copy the image or the down-arrow icon to save a local image.
 Both buttons export the screenshot even when text is selected. Release outside a button to cancel.
 Ctrl+C copies the image when no text is selected, Ctrl+S opens Save As and Esc cancels the capture.
 Cancelling the save dialog returns to the editor.
+
+## Download and startup
+
+Open [Windows build](https://github.com/vinitava07/printerino/actions/workflows/windows.yml),
+select a successful run and download **Printerino-Windows-x64** under Artifacts.
+Extract the ZIP to a permanent folder before launching printerino.exe.
+The archive includes a SHA-256 checksum for the executable.
+
+No installer is required. Right-click the tray icon and select **Start with Windows**
+to launch Printerino in the background when you sign in to your Windows account.
+Select it again to disable startup. This changes only the Printerino entry under
+`HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`.
+Turn it off before moving or deleting the executable. After moving it, launch
+the new copy and enable startup again. If Windows has disabled the startup item,
+check Task Manager → Startup apps.
 
 ## Mouse pointer
 

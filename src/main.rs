@@ -8,6 +8,7 @@ use windows_sys::Win32::{
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
+mod startup;
 mod tray;
 mod editor;
 mod lettering;
