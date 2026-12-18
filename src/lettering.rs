@@ -6,18 +6,21 @@ pub struct Fonts(Vec<HANDLE>);
 
 impl Fonts {
     pub unsafe fn load() -> Result<Self> {
+        // SAFETY: Only bundled, immutable font bytes are passed here. Windows copies
+        // the bytes synchronously and writes the count to a live u32.
         let files: [&[u8]; 3] = [
             include_bytes!("../fonts/Lato.ttf"),
             include_bytes!("../fonts/PTSerif.ttf"),
             include_bytes!("../fonts/SpaceMono.ttf"),
         ];
-        let mut fonts = Self(Vec::new());
+        let mut fonts = Self(Vec::with_capacity(files.len()));
         for file in files {
-            let mut count = 0;
-            let handle = AddFontMemResourceEx(file.as_ptr().cast(), file.len() as u32,
-                null_mut(), &mut count);
+            let count = std::cell::Cell::new(0u32);
+            let handle = AddFontMemResourceEx(file.as_ptr().cast(), u32::try_from(file.len())?,
+                null_mut(), count.as_ptr());
             if handle.is_null() { return Err("Could not load the bundled fonts".into()); }
             fonts.0.push(handle);
+            if count.get()==0 {return Err("The font contains no usable faces".into());}
         }
         Ok(fonts)
     }
@@ -25,6 +28,7 @@ impl Fonts {
 
 impl Drop for Fonts {
     fn drop(&mut self) {
+        // SAFETY: Every successful registration contributes one owned handle.
         for h in self.0.drain(..) { unsafe { RemoveFontMemResourceEx(h); } }
     }
 }
@@ -70,13 +74,15 @@ impl Style {
     }
 
     unsafe fn font(self) -> HFONT {
-        let name: Vec<u16> = FACES[self.face].encode_utf16().chain([0]).collect();
+        // SAFETY: Choose a bundled face and retain the terminated name through CreateFontW.
+        let name: Vec<u16> = FACES.get(self.face).unwrap_or(&FACES[0]).encode_utf16().chain([0]).collect();
         CreateFontW(-self.size, 0, 0, 0, if self.bold {700} else {400},
             self.italic as u32, self.underline as u32, 0, 0, 0, 0,
             ANTIALIASED_QUALITY as u32, 0, name.as_ptr())
     }
 
     pub unsafe fn controls(self, dc: HDC, x: i32, y: i32) {
+        // SAFETY: The panel lends its DC. Unselect each temporary font before deletion.
         let size = format!("{} px", self.size);
         let labels = [FACES[self.face], "−", &size, "+", "B", "I", "U", "OK"];
         let flags = [false,false,false,false,self.bold,self.italic,self.underline,true];
@@ -103,15 +109,29 @@ impl Style {
 }
 
 impl Label {
+    fn valid(&self) -> bool {
+        self.text.is_char_boundary(self.pos) && self.text.is_char_boundary(self.anchor)
+    }
+
     fn range(&self) -> std::ops::Range<usize> {
         self.anchor.min(self.pos)..self.anchor.max(self.pos)
     }
 
     pub fn insert(&mut self, value: &str) {
+        if !self.valid() {return;}
         let range = self.range();
-        self.pos = range.start + value.len();
-        self.anchor = self.pos;
-        self.text.replace_range(range,value);
+        let Some(len) = (self.text.len()-range.len()).checked_add(value.len()) else {return};
+        if len > 8192 || value.contains('\0') {return;}
+        let mut next=String::new();
+        if next.try_reserve_exact(len).is_err() {return;}
+        next.push_str(&self.text[..range.start]);
+        next.push_str(value);
+        let pos=next.len();
+        next.push_str(&self.text[range.end..]);
+        if next.split('\n').count()>256 {return;}
+        self.text=next;
+        self.pos=pos;
+        self.anchor=pos;
     }
 
     fn step(&self, right: bool, word: bool) -> usize {
@@ -149,6 +169,7 @@ impl Label {
     }
 
     pub fn key(&mut self, key:u16, ctrl:bool, shift:bool) -> bool {
+        if !self.valid() {return true;}
         let range = self.range();
         let start = self.text[..self.pos].rfind('\n').map_or(0,|i|i+1);
         let end = self.text[self.pos..].find('\n').map_or(self.text.len(),|i|self.pos+i);
@@ -162,6 +183,7 @@ impl Label {
             }
             VK_V if ctrl => {
                 if let Ok(text)=arboard::Clipboard::new().and_then(|mut cb|cb.get_text()) {
+                    if text.len()>16384 {return true;}
                     self.insert(&text.replace("\r\n","\n").replace('\r',"\n"));
                 }
                 return true;
@@ -183,7 +205,7 @@ impl Label {
                 let line=if key==VK_UP {
                     if start==0 {0} else {self.text[..start-1].rfind('\n').map_or(0,|i|i+1)}
                 } else {(end+1).min(self.text.len())};
-                let row=self.text[line..].split('\n').next().unwrap();
+                let row=self.text[line..].split('\n').next().unwrap_or_default();
                 self.pos=line+row.char_indices().nth(col).map_or(row.len(),|(i,_)|i);
             }
             _ => return false,
@@ -194,6 +216,7 @@ impl Label {
 
     unsafe fn width(dc:HDC, s:&str) -> i32 {
         if s.is_empty() {return 0;}
+        // SAFETY: Input is a bounded UTF-8 label. Count and pointer refer to the same UTF-16 slice.
         let units:Vec<_>=s.encode_utf16().collect();
         let mut size=zeroed();
         GetTextExtentPoint32W(dc,units.as_ptr(),units.len() as i32,&mut size);
@@ -201,16 +224,21 @@ impl Label {
     }
 
     pub fn hit(&self, x:i32, y:i32, drag:bool) -> Option<usize> {
+        // SAFETY: The temporary DC stays on this thread. Each advance array
+        // has exactly one writable slot per UTF-16 code unit, including pairs.
         unsafe {
             let dc=CreateCompatibleDC(null_mut());
+            if dc.is_null() {return None;}
             let font=self.style.font();
+            if font.is_null() {DeleteDC(dc);return None;}
             let old=SelectObject(dc,font);
             let mut metrics=zeroed();
-            GetTextMetricsW(dc,&mut metrics);
-            let h=metrics.tmHeight.max(1);
+            let measured=!old.is_null() && GetTextMetricsW(dc,&mut metrics)!=0;
+            let h=metrics.tmHeight.clamp(1,1024);
             let mut offset=0;
             let mut result=None;
             for (row,line) in self.text.split('\n').enumerate() {
+                if !measured {break;}
                 let top=row as i32*h;
                 if (top..top+h).contains(&y) {
                     if drag || (-2..=Self::width(dc,line)+5).contains(&x) {
@@ -218,17 +246,15 @@ impl Label {
                         let mut widths=vec![0;units.len()];
                         let mut size=zeroed();
                         let mut fit=0;
-                        if !units.is_empty() {
-                            GetTextExtentExPointW(dc,units.as_ptr(),units.len() as i32,
-                                i32::MAX,&mut fit,widths.as_mut_ptr(),&mut size);
-                        }
+                        if !units.is_empty() && GetTextExtentExPointW(dc,units.as_ptr(),units.len() as i32,
+                                i32::MAX,&mut fit,widths.as_mut_ptr(),&mut size)==0 {break;}
                         let mut prev=0;
                         let mut idx=line.len();
                         let mut unit=0;
                         for (i,c) in line.char_indices() {
                             unit+=c.len_utf16();
                             let next=widths[unit-1];
-                            if x < prev+(next-prev)/2 {idx=i;break;}
+                            if i64::from(x) < (i64::from(prev)+i64::from(next))/2 {idx=i;break;}
                             prev=next;
                         }
                         result=Some(offset+idx);
@@ -237,20 +263,30 @@ impl Label {
                 }
                 offset+=line.len()+1;
             }
-            SelectObject(dc,old);
-            DeleteObject(font);
+            if !old.is_null() {SelectObject(dc,old);}
             DeleteDC(dc);
+            DeleteObject(font);
             result.or_else(||drag.then_some(if y<0 {0} else {self.text.len()}))
         }
     }
 
-    pub unsafe fn draw(&self, dc:HDC, x:i32, mut y:i32, color:u32, guide:bool, active:bool) {
+    pub unsafe fn draw(&self, dc:HDC, x:i32, mut y:i32, color:u32, guide:bool, active:bool) -> bool {
+        // SAFETY: Render only valid UTF-8 selections, with initialized metrics,
+        // bounded line counts and a font owned for this draw call.
+        if !self.valid() {return false;}
         let font=self.style.font();
+        if font.is_null() {return false;}
         let old=SelectObject(dc,font);
+        if old.is_null() {DeleteObject(font);return false;}
         SetTextColor(dc,color);
         SetBkMode(dc,TRANSPARENT as i32);
         let mut metrics=zeroed();
-        GetTextMetricsW(dc,&mut metrics);
+        if GetTextMetricsW(dc,&mut metrics)==0 || !(1..=1024).contains(&metrics.tmHeight) {
+            SelectObject(dc,old);
+            DeleteObject(font);
+            return false;
+        }
+        let mut ok=true;
         if guide {
             let mut width = 14;
             let mut bottom = y;
@@ -260,6 +296,7 @@ impl Label {
             }
             let mut rect = RECT { left:x-5, top:y-3, right:x+width+6, bottom:bottom+3 };
             let saved = SaveDC(dc);
+            if saved==0 {SelectObject(dc,old); DeleteObject(font);return false;}
             if active {
                 let brush = GetStockObject(DC_BRUSH);
                 SetDCBrushColor(dc, 0x52301a);
@@ -285,7 +322,7 @@ impl Label {
             let end=offset+line.len();
             let at=|i:usize| x+Self::width(dc,&line[..i.clamp(offset,end)-offset]);
             let units:Vec<_>=line.encode_utf16().collect();
-            if !units.is_empty() {TextOutW(dc,x,y,units.as_ptr(),units.len() as i32);}
+            if !units.is_empty() && TextOutW(dc,x,y,units.as_ptr(),units.len() as i32)==0 {ok=false;break;}
             if active && sel.start<end+1 && sel.end>offset && !sel.is_empty() {
                 let left=at(sel.start);
                 let right=at(sel.end)+if sel.end>end {4} else {0};
@@ -293,7 +330,7 @@ impl Label {
                 SetDCBrushColor(dc,0xb65c19);
                 FillRect(dc,&rect,GetStockObject(DC_BRUSH));
                 SetTextColor(dc,0xffffff);
-                ExtTextOutW(dc,x,y,ETO_CLIPPED,&rect,units.as_ptr(),units.len() as u32,null_mut());
+                if !units.is_empty() { ExtTextOutW(dc,x,y,ETO_CLIPPED,&rect,units.as_ptr(),units.len() as u32,null_mut()); }
                 SetTextColor(dc,color);
             }
             if active && (offset..=end).contains(&self.pos) {
@@ -306,10 +343,12 @@ impl Label {
         }
         SelectObject(dc,old);
         DeleteObject(font);
+        ok
     }
 }
 #[test]
 fn free_fonts_resolve_by_name() -> Result<()> {
+    // SAFETY: Keep registrations alive while testing the owned temporary DC and font handles.
     unsafe {
         let _fonts = Fonts::load()?;
         let dc = CreateCompatibleDC(null_mut());
@@ -325,4 +364,19 @@ fn free_fonts_resolve_by_name() -> Result<()> {
         DeleteDC(dc);
     }
     Ok(())
+}
+
+#[test]
+fn invalid_edits_leave_text_unchanged() {
+    let mut label=Label{text:"é".into(),pos:1,anchor:0,style:Style::default()};
+    label.insert("invalid boundary");
+    assert_eq!(label.text,"é");
+    label.pos=2;
+    for bad in ["x".repeat(8193), "\n".repeat(256), "a\0b".into()] {
+        label.insert(&bad);
+        assert_eq!(label.text,"é");
+        assert_eq!((label.pos,label.anchor),(2,0));
+    }
+    label.insert("😀");
+    assert_eq!(label.pos,4);
 }

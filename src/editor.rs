@@ -23,6 +23,7 @@ fn button_x(i:usize) -> i32 {
 }
 
 pub(super) unsafe fn rounded(dc:HDC, x:i32, y:i32, w:i32, h:i32, radius:i32, color:u32) {
+    // SAFETY: The caller lends a valid DC. Stock objects are restored and never deleted.
     let pen = SelectObject(dc,GetStockObject(NULL_PEN));
     let brush = SelectObject(dc,GetStockObject(DC_BRUSH));
     SetDCBrushColor(dc,color);
@@ -32,7 +33,7 @@ pub(super) unsafe fn rounded(dc:HDC, x:i32, y:i32, w:i32, h:i32, radius:i32, col
 }
 #[derive(Default)]
 pub struct Editor {
-    pub dpi: u32,
+    dpi: u32,
     pressed: Option<usize>,
     pub export_key: Option<u16>,
     pub show_pointer: bool,
@@ -64,16 +65,21 @@ struct Stroke {
 }
 
 impl Editor {
-    pub fn with_dpi(dpi:u32) -> Self { Self {dpi,..Self::default()} }
+    pub fn with_dpi(dpi:u32) -> Self { Self {dpi:dpi.clamp(96,768),..Self::default()} }
+
+    fn reserve_edit(&mut self)->bool {
+        self.history.len()<4096 && self.history.try_reserve(1).is_ok()
+            && self.strokes.len()<2048 && self.strokes.try_reserve(1).is_ok()
+    }
     fn finish(&mut self) {
         self.selecting=false;
         let Some(i)=self.active.take() else {return};
-        let label=self.strokes[i].label.as_ref().unwrap();
+        let Some(label)=self.strokes.get(i).and_then(|s|s.label.as_ref()) else {return};
         if label.text.is_empty() {
             self.strokes.remove(i);
             if let Some(old)=self.before.take() {self.history.push(Change::Removed(i,old));}
         } else if let Some(old)=self.before.take() {
-            let previous=old.label.as_ref().unwrap();
+            let Some(previous)=old.label.as_ref() else {return};
             if old.color!=self.strokes[i].color || previous.text!=label.text || previous.style!=label.style {
                 self.history.push(Change::Edited(i,old));
             }
@@ -83,41 +89,48 @@ impl Editor {
     fn undo(&mut self) {
         self.selecting=false;
         if let Some(i)=self.active.take() {
+            if i>=self.strokes.len() {return;}
             if let Some(old)=self.before.take() {
-                self.style=old.label.as_ref().unwrap().style;
-                self.color=COLORS.iter().position(|c|*c==old.color).unwrap();
+                let Some(label)=old.label.as_ref() else {return};
+                self.style=label.style;
+                self.color=COLORS.iter().position(|c|*c==old.color).unwrap_or_default();
                 self.strokes[i]=old;
             } else {self.strokes.remove(i);}
             return;
         }
         match self.history.pop() {
             Some(Change::Added) => {self.strokes.pop();}
-            Some(Change::Edited(i,s)) => self.strokes[i]=s,
-            Some(Change::Removed(i,s)) => self.strokes.insert(i,s),
-            None => {}
+            Some(Change::Edited(i,s)) => if let Some(dest)=self.strokes.get_mut(i) {*dest=s;},
+            Some(Change::Removed(i,s)) if i<=self.strokes.len() => self.strokes.insert(i,s),
+            _ => {}
         }
     }
 
     fn update_style(&mut self) {
         if let Some(i)=self.active {
-            self.strokes[i].color=COLORS[self.color];
-            self.strokes[i].label.as_mut().unwrap().style=self.style;
+            if let Some(s)=self.strokes.get_mut(i) {
+                if let Some(label)=s.label.as_mut() {
+                    s.color=COLORS[self.color];
+                    label.style=self.style;
+                }
+            }
         }
     }
 
     pub fn input(&mut self, c:char) -> bool {
         let Some(i)=self.active else {return false};
         if c.is_control() {return false;}
-        self.strokes[i].label.as_mut().unwrap().insert(c.encode_utf8(&mut [0;4]));
+        let Some(label)=self.strokes.get_mut(i).and_then(|s|s.label.as_mut()) else {return false};
+        label.insert(c.encode_utf8(&mut [0;4]));
         true
     }
 
     fn text_click(&mut self,p:Pos,shift:bool) {
         self.selecting=true;
         if let Some(i)=self.active {
-            let s=&mut self.strokes[i];
-            let (x,y)=s.points[0];
-            let label=s.label.as_mut().unwrap();
+            let Some(s)=self.strokes.get_mut(i) else {return};
+            let Some(&(x,y))=s.points.first() else {return};
+            let Some(label)=s.label.as_mut() else {return};
             if let Some(pos)=label.hit(p.0-x,p.1-y,false) {
                 label.pos=pos;
                 if !shift {label.anchor=pos;}
@@ -125,17 +138,18 @@ impl Editor {
             }
         }
         self.finish();
+        if !self.reserve_edit() {return;}
         self.selecting=true;
         for (i,s) in self.strokes.iter_mut().enumerate().rev() {
-            let (x,y)=s.points[0];
+            let Some(&(x,y))=s.points.first() else {continue};
             let Some(label)=s.label.as_ref() else {continue};
             if p.1<y || p.0<x-2 {continue;}
             if let Some(pos)=label.hit(p.0-x,p.1-y,false) {
                 self.before=Some(s.clone());
                 self.active=Some(i);
-                self.color=COLORS.iter().position(|c|*c==s.color).unwrap();
+                self.color=COLORS.iter().position(|c|*c==s.color).unwrap_or_default();
                 self.style=label.style;
-                let label=s.label.as_mut().unwrap();
+                let Some(label)=s.label.as_mut() else {return};
                 label.pos=pos;
                 label.anchor=pos;
                 return;
@@ -160,6 +174,7 @@ impl Editor {
         let (x,y,scale) = self.layout(r,width,height);
         let (dx,dy) = ((p.0-x)*96/scale, (p.1-y)*96/scale);
         let selected = !area.dragging && r.left < r.right && r.top < r.bottom;
+        // SAFETY: LoadCursorW only receives shared system cursor identifiers.
         let over_bar = selected && !self.hidden && (0..WIDTH).contains(&dx)
             && (0..HEIGHT).contains(&dy);
         let inside = (r.left..r.right).contains(&p.0) && (r.top..r.bottom).contains(&p.1);
@@ -192,17 +207,22 @@ impl Editor {
             return true;
         }
         if let Some(i)=self.active {
+            let Some(label)=self.strokes.get_mut(i).and_then(|s|s.label.as_mut()) else {
+                self.active=None;
+                self.selecting=false;
+                return true;
+            };
             match key {
                 VK_ESCAPE => self.undo(),
                 VK_RETURN if !shift => self.finish(),
-                VK_RETURN => self.strokes[i].label.as_mut().unwrap().insert("\n"),
+                VK_RETURN => label.insert("\n"),
                 VK_Z if ctrl => self.undo(),
                 VK_B | VK_I | VK_U if ctrl => {
                     self.style.change(if key == VK_B {4} else if key == VK_I {5} else {6});
                     self.update_style();
                 }
                 VK_TAB => self.hidden = !self.hidden,
-                _ => return self.strokes[i].label.as_mut().unwrap().key(key,ctrl,shift),
+                _ => return label.key(key,ctrl,shift),
             }
             return true;
         }
@@ -218,6 +238,7 @@ impl Editor {
 
     pub fn pointer(&mut self, area: &mut Area, width: i32, height: i32, p: Pos, msg: u32) -> bool {
         let r = area.bounds();
+        if msg==WM_LBUTTONDOWN {self.drawing=false;self.selecting=false;self.export_key=None;}
         let selected = r.right > r.left && r.bottom > r.top;
         let (x,y,scale) = self.layout(r,width,height);
         let (dx,dy) = ((p.0-x)*96/scale, (p.1-y)*96/scale);
@@ -268,9 +289,11 @@ impl Editor {
                 *area = Area { start: p, end: p, dragging: true };
             } else if (r.left..r.right).contains(&p.0) && (r.top..r.bottom).contains(&p.1) {
                 if self.tool == 6 {
+                    // SAFETY: Query only the Shift state during this UI click.
                     self.text_click(p,unsafe {GetKeyState(VK_SHIFT as i32)<0});
                     return true;
                 }
+                if !self.reserve_edit() {return false;}
                 self.history.push(Change::Added);
                 self.drawing = true;
                 self.strokes.push(Stroke { label: None, tool: self.tool, color: COLORS[self.color], points: vec![p] });
@@ -279,10 +302,11 @@ impl Editor {
         if self.selecting && msg!=WM_LBUTTONDOWN {
             if msg==WM_LBUTTONUP {self.selecting=false;}
             if let Some(i)=self.active {
-                let s=&mut self.strokes[i];
-                let (x,y)=s.points[0];
-                let label=s.label.as_mut().unwrap();
-                label.pos=label.hit(p.0-x,p.1-y,true).unwrap();
+                let Some(s)=self.strokes.get_mut(i) else {return false};
+                let Some(&(x,y))=s.points.first() else {return false};
+                let Some(label)=s.label.as_mut() else {return false};
+                let Some(pos)=label.hit(p.0-x,p.1-y,true) else {return false};
+                label.pos=pos;
                 return true;
             }
         }
@@ -292,10 +316,14 @@ impl Editor {
             return true;
         }
         if self.drawing {
+            if !selected {self.drawing=false;return false;}
             let end = (p.0.clamp(r.left, r.right-1), p.1.clamp(r.top, r.bottom-1));
-            let stroke = self.strokes.last_mut().unwrap();
+            let Some(stroke)=self.strokes.last_mut() else {self.drawing=false;return false};
             if stroke.tool != 1 { stroke.points.truncate(1); }
-            if stroke.points.last() != Some(&end) { stroke.points.push(end); }
+            if stroke.points.last()!=Some(&end) {
+                if stroke.points.len()>=32768 || stroke.points.try_reserve(1).is_err() {self.drawing=false;return false;}
+                stroke.points.push(end);
+            }
             self.drawing = msg != WM_LBUTTONUP;
             return true;
         }
@@ -304,7 +332,9 @@ impl Editor {
 
     // Quarter-pixel coordinates keep stroke widths consistent across display scales.
     unsafe fn icon(dc:HDC, i:usize, x:i32, y:i32, ink:u32) {
+        // SAFETY: Restore the borrowed DC before releasing the selected pen.
         let saved=SaveDC(dc);
+        if saved==0 {return;}
         SetWindowExtEx(dc,4,4,null_mut());
         let (x,y)=(4*x,4*y);
         let pen=CreatePen(PS_SOLID,7,ink);
@@ -364,7 +394,9 @@ impl Editor {
     }
     pub unsafe fn toolbar(&self, dc: HDC, r: RECT, width: i32, height: i32) {
         if self.hidden { return; }
+        // SAFETY: Keep the temporary layer alive through the final blit.
         let saved = SaveDC(dc);
+        if saved==0 {return;}
         let (x,y,scale) = self.layout(r,width,height);
         let h = if self.tool == 6 { TEXT_Y+46 } else { HEIGHT };
         let (w,out_h)=(WIDTH*scale/96,h*scale/96);
@@ -373,6 +405,7 @@ impl Editor {
             let tmp = buffer.dc;
             StretchBlt(tmp,0,0,WIDTH*factor,h*factor,dc,x,y,w,out_h,SRCCOPY);
             let map = SaveDC(tmp);
+            if map==0 {RestoreDC(dc,saved);return;}
             SetMapMode(tmp,MM_ANISOTROPIC);
             SetWindowExtEx(tmp,1,1,null_mut());
             SetViewportExtEx(tmp,factor,factor,null_mut());
@@ -388,6 +421,7 @@ impl Editor {
     }
 
     unsafe fn panel(&self,dc:HDC,x:i32,y:i32) {
+        // SAFETY: Draw within the saved toolbar context with bounded button positions.
         rounded(dc,x,y,WIDTH,HEIGHT,14,0x483d38);
         rounded(dc,x+1,y+1,WIDTH-2,HEIGHT-2,13,0x241e1b);
         if self.tool == 6 { self.style.controls(dc,x,y+TEXT_Y); }
@@ -420,44 +454,48 @@ impl Editor {
             rounded(dc,cx-8,y+20,16,16,8,color);
         }
     }
-    pub unsafe fn render(&self, dc: HDC, r: RECT, offset: Pos, preview: bool) {
+    pub unsafe fn render(&self, dc: HDC, r: RECT, offset: Pos, preview: bool) -> bool {
+        // SAFETY: The capture owns the target. Do not modify an unsaved DC.
         let saved = SaveDC(dc);
-        SetViewportOrgEx(dc, offset.0, offset.1, null_mut());
-        IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
-        SelectObject(dc, GetStockObject(NULL_BRUSH));
+        if saved==0 {return false;}
+        let mut ok=SetViewportOrgEx(dc, offset.0, offset.1, null_mut())!=0
+            && IntersectClipRect(dc, r.left, r.top, r.right, r.bottom)!=0
+            && !SelectObject(dc, GetStockObject(NULL_BRUSH)).is_null();
         for (index, s) in self.strokes.iter().enumerate() {
+            if !ok {break;}
+            let (Some(&(x,y)),Some(&(u,v)))=(s.points.first(),s.points.last()) else {ok=false;break;};
             if let Some(label) = &s.label {
-                let (x,y) = s.points[0];
-                label.draw(dc,x,y,s.color,preview && self.tool == 6,preview && self.active == Some(index));
+                ok=label.draw(dc,x,y,s.color,preview && self.tool == 6,preview && self.active == Some(index));
                 continue;
             }
             let pen = CreatePen(PS_SOLID, 3, s.color);
+            if pen.is_null() {ok=false;break;}
             let old = SelectObject(dc, pen);
-            let (x,y) = s.points[0];
-            let (u,v) = *s.points.last().unwrap();
+            if old.is_null() {DeleteObject(pen);ok=false;break;}
+
             let (l,t,bx,by) = (x.min(u), y.min(v), x.max(u)+1, y.max(v)+1);
             match s.tool {
-                4 => { Rectangle(dc, l,t,bx,by); }
-                5 => { Ellipse(dc, l,t,bx,by); }
+                4 => { ok &= Rectangle(dc, l,t,bx,by)!=0; }
+                5 => { ok &= Ellipse(dc, l,t,bx,by)!=0; }
                 _ => {
-                    MoveToEx(dc,x,y,null_mut());
-                    if s.points.len() == 1 { LineTo(dc,x+1,y); }
-                    for &(a,b) in &s.points[1..] { LineTo(dc,a,b); }
+                    ok &= MoveToEx(dc,x,y,null_mut())!=0;
+                    if s.points.len() == 1 { ok &= LineTo(dc,x+1,y)!=0; }
+                    for &(a,b) in &s.points[1..] { ok &= LineTo(dc,a,b)!=0; }
                     if s.tool == 3 {
                         let (dx,dy) = ((u-x) as f64,(v-y) as f64);
                         let len = (dx.hypot(dy)*0.45).min(18.);
                         for angle in [-0.5,0.5] {
                             let a = dy.atan2(dx) + angle;
-                            MoveToEx(dc,u,v,null_mut());
-                            LineTo(dc,u-(a.cos()*len).round() as i32,v-(a.sin()*len).round() as i32);
+                            ok &= MoveToEx(dc,u,v,null_mut())!=0;
+                            ok &= LineTo(dc,u-(a.cos()*len).round() as i32,v-(a.sin()*len).round() as i32)!=0;
                         }
                     }
                 }
             }
-            SelectObject(dc,old);
+            ok &= !SelectObject(dc,old).is_null();
             DeleteObject(pen);
         }
-        RestoreDC(dc,saved);
+        RestoreDC(dc,saved)!=0 && ok
     }
 }
 
@@ -506,6 +544,7 @@ fn toolbar_hits_and_hints() {
 
 #[test]
 fn text_export_and_undo() -> Result<()> {
+    // SAFETY: The test owns its temporary drawing context and keeps bundled fonts registered.
     unsafe {
         let _fonts = lettering::Fonts::load()?;
         let desktop = GetDC(null_mut());
@@ -552,6 +591,7 @@ fn text_export_and_undo() -> Result<()> {
 
 #[test]
 fn reopen_and_select_words() -> Result<()> {
+    // SAFETY: The test holds registrations for the full editor lifetime.
     let _fonts = unsafe { lettering::Fonts::load()? };
     let mut e=Editor::default();
     e.key(VK_T,false,false);
@@ -591,6 +631,7 @@ fn reopen_and_select_words() -> Result<()> {
 #[test]
 #[ignore = "Generate an offline toolbar preview"]
 fn toolbar_preview() -> Result<()> {
+    // SAFETY: The test owns its temporary drawing context and keeps bundled fonts registered.
     unsafe {
         let _fonts=lettering::Fonts::load()?;
         for scale in [96,144,192] {
@@ -630,4 +671,16 @@ fn toolbar_preview() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn interrupted_drag_and_missing_selection_do_not_panic() {
+    let mut editor=Editor::default();
+    let mut area=Area::default();
+    editor.drawing=true;
+    assert!(!editor.pointer(&mut area,800,600,(1,1),WM_MOUSEMOVE));
+    editor.active=Some(usize::MAX);
+    assert!(!editor.input('a'));
+    assert!(editor.key(VK_RETURN,false,false));
+    assert!(editor.active.is_none());
 }

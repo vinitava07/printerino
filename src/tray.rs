@@ -10,11 +10,13 @@ const ICON_ID:u32=101;
 fn wide(s:&str)->Vec<u16> { s.encode_utf16().chain([0]).collect() }
 
 pub unsafe fn icon(instance:HINSTANCE, small:bool)->HICON {
+    // SAFETY: The integer resource ID fits in a WORD. LR_SHARED retains ownership in Windows.
     let size=GetSystemMetrics(if small {SM_CXSMICON} else {SM_CXICON});
     LoadImageW(instance,ICON_ID as *const u16,IMAGE_ICON,size,size,LR_SHARED)
 }
 
 pub unsafe fn restart_message()->u32 {
+    // SAFETY: Registration copies the terminated string during this call.
     RegisterWindowMessageW(wide("TaskbarCreated").as_ptr())
 }
 
@@ -26,6 +28,8 @@ pub struct Tray {
 
 impl Tray {
     pub unsafe fn new(hwnd: HWND, instance:HINSTANCE)->Result<Self> {
+        // SAFETY: This zero-initializable Win32 record stores only scalar fields,
+        // owned arrays and handles borrowed from the live window and module.
         let mut data:NOTIFYICONDATAW=zeroed();
         data.cbSize=size_of::<NOTIFYICONDATAW>() as u32;
         data.hWnd=hwnd;
@@ -43,23 +47,28 @@ impl Tray {
     }
 
     pub unsafe fn register(&mut self) {
+        // SAFETY: The window and hotkey are bound to the same UI thread.
         if !self.registered {
             self.registered=RegisterHotKey(self.data.hWnd,HOTKEY,MOD_NOREPEAT,VK_SNAPSHOT as u32)!=0;
         }
         let tip=if self.registered {"Printerino — Print Screen to capture"}
             else {"Printerino — Click to capture (Print Screen unavailable)"};
         self.data.szTip=[0;128];
-        for (i,c) in tip.encode_utf16().enumerate() {self.data.szTip[i]=c;}
+        for (slot,c) in self.data.szTip[..127].iter_mut().zip(tip.encode_utf16()) {*slot=c;}
     }
 
+    // SAFETY: Reuse the live record only while the window exists.
     pub unsafe fn restore(&self) {Shell_NotifyIconW(NIM_ADD,&self.data);}
 
     pub unsafe fn warn(&self) {
+        // SAFETY: The terminated strings remain live until the dialog returns.
         MessageBoxW(self.data.hWnd,wide("Print Screen is unavailable. Close other screenshot tools or turn off the Print Screen shortcut for Snipping Tool in Windows Settings, then choose Retry Print Screen from the tray menu. You can still click the tray icon to capture.").as_ptr(),
             wide("Printerino").as_ptr(),MB_OK|MB_ICONINFORMATION);
     }
 
     pub unsafe fn menu(&mut self) {
+        // SAFETY: TrackPopupMenu borrows the menu synchronously. No editor
+        // borrow is held during nested dispatch, and the menu is destroyed once.
         let hwnd=self.data.hWnd;
         let menu=CreatePopupMenu();
         if menu.is_null() {return;}
@@ -72,7 +81,7 @@ impl Tray {
         AppendMenuW(menu,MF_SEPARATOR,0,null_mut());
         AppendMenuW(menu,MF_STRING,3,wide("Quit Printerino").as_ptr());
         let mut pos=zeroed();
-        GetCursorPos(&mut pos);
+        if GetCursorPos(&mut pos)==0 {DestroyMenu(menu);return;}
         SetForegroundWindow(hwnd);
         let action=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,pos.x,pos.y,0,hwnd,null_mut());
         DestroyMenu(menu);
@@ -95,6 +104,7 @@ impl Tray {
 
 impl Drop for Tray {
     fn drop(&mut self) {
+        // SAFETY: Release the thread hotkey and tray registration before the HWND.
         unsafe {
             if self.registered {UnregisterHotKey(self.data.hWnd,HOTKEY);}
             Shell_NotifyIconW(NIM_DELETE,&self.data);

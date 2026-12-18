@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 // Opt in only. This test replaces the Windows clipboard with a synthetic image.
 #[test]
 #[ignore = "Replaces clipboard contents. Run explicitly with cargo test --test clipboard -- --ignored"]

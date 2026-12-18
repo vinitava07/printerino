@@ -8,6 +8,7 @@ use windows_sys::Win32::{
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
+mod storage;
 mod startup;
 mod tray;
 mod editor;
@@ -49,25 +50,32 @@ struct Screen {
 
 impl Drop for Layer {
     fn drop(&mut self) {
+        // SAFETY: Each layer owns one memory DC and bitmap on the UI thread.
+        // The original selection is borrowed. Destroying the DC also deselects
+        // the bitmap if restoring the selection failed.
         unsafe {
-            SelectObject(self.dc, self.previous);
-            DeleteObject(self.bitmap);
-            DeleteDC(self.dc);
+            if !self.previous.is_null() { SelectObject(self.dc, self.previous); }
+            if !self.dc.is_null() { DeleteDC(self.dc); }
+            if !self.bitmap.is_null() { DeleteObject(self.bitmap); }
         }
     }
 }
 
 impl Layer {
     unsafe fn new(source: HDC, w: i32, h: i32) -> Result<Self> {
-        let dc = CreateCompatibleDC(source);
-        let bitmap = CreateCompatibleBitmap(source, w, h);
-        let previous = SelectObject(dc, bitmap);
-        let layer = Self { dc, bitmap, previous };
-        if previous.is_null() { return Err("Could not prepare the image".into()); }
+        // SAFETY: The caller lends a live source DC. Drop covers partial initialization.
+        storage::rgba_len(w.try_into()?,h.try_into()?)?;
+        let mut layer = Self {dc:CreateCompatibleDC(source),bitmap:null_mut(),previous:null_mut()};
+        if layer.dc.is_null() {return Err("Could not create a drawing context".into());}
+        layer.bitmap=CreateCompatibleBitmap(source,w,h);
+        if layer.bitmap.is_null() {return Err("Could not allocate a bitmap".into());}
+        layer.previous=SelectObject(layer.dc,layer.bitmap);
+        if layer.previous.is_null() { return Err("Could not prepare the image".into()); }
         Ok(layer)
     }
 
     unsafe fn blurred(&self, w: i32, h: i32) -> Result<Self> {
+        // SAFETY: All three layers are owned, distinct and have validated dimensions.
         // Filter once at two scales before selection starts.
         let (sw, sh) = ((w / 2).max(1), (h / 2).max(1));
         let small = Self::new(self.dc, sw, sh)?;
@@ -97,6 +105,7 @@ struct Pencil(HCURSOR);
 
 impl Pencil {
     unsafe fn new() -> Result<Self> {
+        // SAFETY: Each mask contains exactly 32 rows of four initialized bytes.
         // 32 px AND and XOR masks. The tip at (2, 28) is the hotspot.
         let mut and = [0xffu8; 128];
         let mut xor = [0u8; 128];
@@ -123,6 +132,7 @@ impl Pencil {
 }
 
 impl Drop for Pencil {
+    // SAFETY: Only the nonshared cursor returned by CreateCursor is owned here.
     fn drop(&mut self) { unsafe { DestroyCursor(self.0); } }
 }
 
@@ -134,15 +144,17 @@ struct CapturedPointer {
 
 impl CapturedPointer {
     unsafe fn capture(origin_x: i32, origin_y: i32) -> Option<Self> {
+        // SAFETY: CURSORINFO is a plain output record with its size set before use.
         let mut cursor: CURSORINFO = zeroed();
         cursor.cbSize = size_of::<CURSORINFO>() as u32;
         if GetCursorInfo(&mut cursor) == 0 || cursor.flags != CURSOR_SHOWING {
             return None;
         }
-        Self::snapshot(cursor.hCursor, cursor.ptScreenPos.x-origin_x, cursor.ptScreenPos.y-origin_y)
+        Self::snapshot(cursor.hCursor, cursor.ptScreenPos.x.checked_sub(origin_x)?, cursor.ptScreenPos.y.checked_sub(origin_y)?)
     }
 
     unsafe fn snapshot(handle: HCURSOR, x: i32, y: i32) -> Option<Self> {
+        // SAFETY: Copy the borrowed cursor. GetIconInfo returns owned bitmap copies.
         let icon = CopyIcon(handle);
         if icon.is_null() { return None; }
         let mut info = zeroed();
@@ -152,29 +164,37 @@ impl CapturedPointer {
         }
         DeleteObject(info.hbmMask);
         if !info.hbmColor.is_null() { DeleteObject(info.hbmColor); }
-        Some(Self { icon, left:x-info.xHotspot as i32, top:y-info.yHotspot as i32 })
+        let mut copy = Self { icon, left:0, top:0 };
+        copy.left=x.checked_sub(info.xHotspot.try_into().ok()?)?;
+        copy.top=y.checked_sub(info.yHotspot.try_into().ok()?)?;
+        Some(copy)
     }
 }
 
 impl Drop for CapturedPointer {
+    // SAFETY: This handle is a uniquely owned CopyIcon result.
     fn drop(&mut self) { unsafe { DestroyIcon(self.icon); } }
 }
 
 impl Screen {
-    unsafe fn overlay(&self, dc: HDC, r: RECT, preview: bool) {
+    unsafe fn overlay(&self, dc: HDC, r: RECT, preview: bool) -> bool {
+        // SAFETY: The destination is borrowed for this paint. Crop bounds are screen-relative.
         let offset = if preview { (0,0) } else { (-r.left,-r.top) };
         if self.editor.show_pointer {
             if let Some(p) = &self.pointer {
                 let saved = SaveDC(dc);
-                IntersectClipRect(dc, r.left+offset.0, r.top+offset.1, r.right+offset.0, r.bottom+offset.1);
-                DrawIconEx(dc, p.left+offset.0, p.top+offset.1, p.icon, 0, 0, 0, null_mut(), DI_NORMAL);
-                RestoreDC(dc,saved);
+                if saved == 0 {return false;}
+                let clipped=IntersectClipRect(dc, r.left+offset.0, r.top+offset.1, r.right+offset.0, r.bottom+offset.1)!=0;
+                let drawn=clipped && DrawIconEx(dc, p.left.saturating_add(offset.0), p.top.saturating_add(offset.1), p.icon, 0, 0, 0, null_mut(), DI_NORMAL)!=0;
+                if RestoreDC(dc,saved)==0 || !drawn {return false;}
             }
         }
-        self.editor.render(dc, r, offset, preview);
+        self.editor.render(dc, r, offset, preview)
     }
 
     unsafe fn capture(x: i32, y: i32, width: i32, height: i32) -> Result<Self> {
+        // SAFETY: Reject invalid virtual screens before allocating layers or copying pixels.
+        storage::rgba_len(width.try_into()?,height.try_into()?)?;
         let pointer = CapturedPointer::capture(x,y);
         let desktop = GetDC(null_mut());
         if desktop.is_null() { return Err("Display unavailable".into()); }
@@ -191,8 +211,12 @@ impl Screen {
     }
 
     unsafe fn present(&self, target: HDC, rect: RECT) {
+        // SAFETY: Only copy a nonempty, validated region of the owned frame.
+        if target.is_null() || rect.left<0 || rect.top<0 || rect.right>self.width ||
+            rect.bottom>self.height || rect.left>=rect.right || rect.top>=rect.bottom { return; }
         let dc = self.frame.dc;
         let saved = SaveDC(dc);
+        if saved==0 {return;}
         IntersectClipRect(dc, rect.left, rect.top, rect.right, rect.bottom);
         self.paint(dc);
         RestoreDC(dc, saved);
@@ -201,13 +225,16 @@ impl Screen {
     }
 
     unsafe fn cursor_at(&self, p: (i32, i32)) {
+        // SAFETY: The screen keeps its pencil alive until the cursor is reset.
         SetCursor(self.editor.cursor(self.area, self.width, self.height, p, self.pencil.0));
     }
 
     unsafe fn paint(&self, target: HDC) {
         let r = self.area.bounds();
         let (w, h) = (r.right - r.left, r.bottom - r.top);
+        // SAFETY: Use the borrowed target only within the saved drawing state.
         let saved = SaveDC(target);
+        if saved==0 {return;}
         if w > 0 && h > 0 {
             BitBlt(target, r.left, r.top, w, h, self.original.dc, r.left, r.top, SRCCOPY);
             self.overlay(target, r, true);
@@ -251,47 +278,58 @@ impl Screen {
 
     unsafe fn crop(&self) -> Result<Option<(usize, usize, Vec<u8>)>> {
         let r = self.area.bounds();
-        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        if r.left<0 || r.top<0 || r.right>self.width || r.bottom>self.height {
+            return Err("Selection outside the captured screen".into());
+        }
+        let (w,h) = (r.right-r.left,r.bottom-r.top);
         if self.area.dragging || w == 0 || h == 0 { return Ok(None); }
+        let (width,height)=(usize::try_from(w)?,usize::try_from(h)?);
+        let mut data=storage::buffer(storage::rgba_len(width,height)?)?;
+        // SAFETY: A 32-bit BI_RGB row is exactly width * 4 bytes and DWORD aligned
+        // in length. The zeroed header requests top-down rows and no palette.
         let mut info: BITMAPINFO = zeroed();
         info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
         info.bmiHeader.biWidth = w;
         info.bmiHeader.biHeight = -h;
         info.bmiHeader.biPlanes = 1;
         info.bmiHeader.biBitCount = 32;
-        let mut data: Vec<u8> = vec![0; w as usize * h as usize * 4];
-        let dc = CreateCompatibleDC(self.original.dc);
-        let bmp = CreateCompatibleBitmap(self.original.dc, w, h);
-        let old = SelectObject(dc, bmp);
-        let copied = !old.is_null() &&
-            BitBlt(dc, 0, 0, w, h, self.original.dc, r.left, r.top, SRCCOPY) != 0;
-        if copied { self.overlay(dc, r, false); }
-        SelectObject(dc, old);
-        let ok = copied && GetDIBits(dc, bmp, 0, h as u32, data.as_mut_ptr().cast(),
-            &mut info, DIB_RGB_COLORS) == h;
-        DeleteObject(bmp);
-        DeleteDC(dc);
-        if !ok { return Err("Could not crop the image".into()); }
-        for pixel in data.chunks_exact_mut(4) {
+        let mut layer=Layer::new(self.original.dc,w,h)?;
+        if BitBlt(layer.dc,0,0,w,h,self.original.dc,r.left,r.top,SRCCOPY)==0 {
+            return Err("Could not copy the selection".into());
+        }
+        if !self.overlay(layer.dc,r,false) {return Err("Could not render all annotations. Nothing was exported.".into());}
+        // SAFETY: GetDIBits requires the bitmap to be deselected. The buffer
+        // above covers exactly the requested rows and lives through the call.
+        if SelectObject(layer.dc,layer.previous)!=layer.bitmap {
+            return Err("Could not detach the selection".into());
+        }
+        layer.previous=null_mut();
+        if GetDIBits(layer.dc,layer.bitmap,0,u32::try_from(h)?,data.as_mut_ptr().cast(),
+            &mut info,DIB_RGB_COLORS)!=h { return Err("Could not crop the image".into()); }
+        for pixel in data.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
             pixel[3] = 255;
         }
-        Ok(Some((w as usize, h as usize, data)))
+        Ok(Some((width,height,data)))
     }
 }
 
 thread_local! {
+    static CALLBACK_FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SCREEN: RefCell<Option<Screen>> = const { RefCell::new(None) };
 }
 
 unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // SAFETY: Windows supplies the callback arguments. No references are retained
+    // across dispatch. Refuse nested borrows and contain panics at the ABI boundary.
+    let outcome = std::panic::catch_unwind(|| {
     match msg {
         WM_ERASEBKGND => return 1,
         WM_SETCURSOR if lp as u16 == HTCLIENT as u16 => {
             let mut p = zeroed();
             if GetCursorPos(&mut p) != 0 && ScreenToClient(hwnd, &mut p) != 0 {
                 SCREEN.with(|state| {
-                    if let Some(s) = state.borrow().as_ref() { s.cursor_at((p.x, p.y)); }
+                    if let Ok(state)=state.try_borrow() {if let Some(s)=state.as_ref() { s.cursor_at((p.x, p.y)); }}
                 });
                 return 1;
             }
@@ -300,7 +338,8 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         WM_CHAR => {
             if let Some(c) = char::from_u32(wp as u32) {
                 SCREEN.with(|state| {
-                    if let Some(s) = state.borrow_mut().as_mut() {
+                    let Ok(mut state)=state.try_borrow_mut() else {return};
+                    if let Some(s) = state.as_mut() {
                         if s.editor.input(c) { InvalidateRect(hwnd, &s.area.bounds(), 0); }
                     }
                 });
@@ -309,15 +348,19 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         WM_PAINT => {
             let mut paint = zeroed();
             let dc = BeginPaint(hwnd, &mut paint);
-            SCREEN.with(|state| {
-                if let Some(s) = state.borrow().as_ref() { s.present(dc, paint.rcPaint); }
-            });
-            EndPaint(hwnd, &paint);
+            // Finish the paint transaction even if the renderer panics.
+            let painted=std::panic::catch_unwind(|| SCREEN.with(|state| {
+                if let Ok(state)=state.try_borrow() {
+                    if let Some(s)=state.as_ref() { s.present(dc,paint.rcPaint); }
+                }
+            }));
+            EndPaint(hwnd,&paint);
+            if let Err(payload)=painted {std::panic::resume_unwind(payload);}
         }
         WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP => {
             if msg == WM_LBUTTONDOWN { SetCapture(hwnd); }
             SCREEN.with(|state| {
-                let mut state = state.borrow_mut();
+                let Ok(mut state)=state.try_borrow_mut() else {return};
                 let Some(s) = state.as_mut() else { return };
                 let p = ((lp as i16 as i32).clamp(0, s.width),
                          ((lp >> 16) as i16 as i32).clamp(0, s.height));
@@ -348,15 +391,22 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
     0
+    });
+    outcome.unwrap_or_else(|_| {
+        CALLBACK_FAILED.set(true);
+        0
+    })
 }
 
 fn encode_image(extension: &str, width: usize, height: usize, pixels: &[u8]) -> Result<Vec<u8>> {
     use image::{ImageFormat, ExtendedColorType, codecs::jpeg::JpegEncoder};
-    let (w,h)=(width as u32,height as u32);
+    storage::validate(width,height,pixels)?;
+    let (w,h)=(u32::try_from(width)?,u32::try_from(height)?);
     let mut out = std::io::Cursor::new(Vec::new());
     match extension.to_ascii_lowercase().as_str() {
         "jpg" | "jpeg" => {
-            let rgb:Vec<u8> = pixels.chunks_exact(4).flat_map(|px| px[..3].iter().copied()).collect();
+            let mut rgb = storage::buffer(pixels.len()/4*3)?;
+            for (dest,src) in rgb.as_chunks_mut::<3>().0.iter_mut().zip(pixels.as_chunks::<4>().0) {dest.copy_from_slice(&src[..3]);}
             JpegEncoder::new_with_quality(&mut out, 98).encode(&rgb,w,h,ExtendedColorType::Rgb8)?;
         }
         ext => {
@@ -392,6 +442,7 @@ fn clipboard_pixels_at_original_size() -> Result<()> {
 }
 
 fn export(copy: bool, width: usize, height: usize, pixels: Vec<u8>) -> Result<bool> {
+    storage::validate(width,height,&pixels)?;
     if copy {
         arboard::Clipboard::new()?.set_image(clipboard_image(width,height,pixels))?;
     } else {
@@ -404,7 +455,7 @@ fn export(copy: bool, width: usize, height: usize, pixels: Vec<u8>) -> Result<bo
             .set_file_name("screenshot").save_file() else { return Ok(false) };
         let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("png");
         let buffer = encode_image(extension,width,height,&pixels)?;
-        std::fs::write(path,buffer)?;
+        storage::save(&path,&buffer)?;
     }
     Ok(true)
 }
@@ -424,13 +475,17 @@ fn file_formats_match_extensions() -> Result<()> {
     Ok(())
 }
 unsafe fn begin_capture(hwnd:HWND)->Result<()> {
+    // SAFETY: The message loop owns this HWND and runs on its creating thread.
     let x=GetSystemMetrics(SM_XVIRTUALSCREEN);
     let y=GetSystemMetrics(SM_YVIRTUALSCREEN);
     let w=GetSystemMetrics(SM_CXVIRTUALSCREEN);
     let h=GetSystemMetrics(SM_CYVIRTUALSCREEN);
     let screen=Screen::capture(x,y,w,h)?;
     SCREEN.with(|state| *state.borrow_mut()=Some(screen));
-    SetWindowPos(hwnd,HWND_TOPMOST,x,y,w,h,SWP_SHOWWINDOW);
+    if SetWindowPos(hwnd,HWND_TOPMOST,x,y,w,h,SWP_SHOWWINDOW)==0 {
+        SCREEN.with(|state| state.borrow_mut().take());
+        return Err(std::io::Error::last_os_error().into());
+    }
     ShowWindow(hwnd,SW_SHOW);
     SetForegroundWindow(hwnd);
     SetFocus(hwnd);
@@ -439,6 +494,7 @@ unsafe fn begin_capture(hwnd:HWND)->Result<()> {
 }
 
 unsafe fn end_capture(hwnd:HWND) {
+    // SAFETY: Reset the active cursor before dropping the screen that owns it.
     if GetCapture()==hwnd {ReleaseCapture();}
     ShowWindow(hwnd,SW_HIDE);
     SetCursor(LoadCursorW(null_mut(),IDC_ARROW));
@@ -446,6 +502,8 @@ unsafe fn end_capture(hwnd:HWND) {
 }
 
 unsafe fn run() -> Result<()> {
+    // SAFETY: The class strings, fonts and window callback outlive message dispatch.
+    // WNDCLASSW and MSG contain only nullable pointers and scalar fields.
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     let title:Vec<u16>="Printerino\0".encode_utf16().collect();
     let name:Vec<u16>="Printerino.Tray.1\0".encode_utf16().collect();
@@ -474,6 +532,11 @@ unsafe fn run() -> Result<()> {
             0 => break,
             _ => {}
         }
+        if CALLBACK_FAILED.replace(false) {
+            end_capture(hwnd);
+            show_error("The editor encountered an error. Capture cancelled.".into());
+            continue;
+        }
         let active=SCREEN.with(|state| state.borrow().is_some());
         if msg.hwnd==hwnd {
             match msg.message {
@@ -490,11 +553,11 @@ unsafe fn run() -> Result<()> {
             }
         }
         let mut export_key = None;
-        if active && msg.message == WM_KEYDOWN {
+        if active && msg.hwnd==hwnd && msg.message == WM_KEYDOWN {
             let key = msg.wParam as u16;
             let shift = GetKeyState(VK_SHIFT as i32) < 0;
             let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
-            if SCREEN.with(|state| state.borrow_mut().as_mut().unwrap().editor.key(key, ctrl, shift)) {
+            if SCREEN.with(|state| state.borrow_mut().as_mut().is_some_and(|s|s.editor.key(key, ctrl, shift))) {
                 SendMessageW(hwnd, WM_SETCURSOR, hwnd as usize, HTCLIENT as isize);
                 InvalidateRect(hwnd, null_mut(), 0);
                 continue;
@@ -511,8 +574,14 @@ unsafe fn run() -> Result<()> {
                 export_key = SCREEN.with(|state| state.borrow_mut().as_mut()?.editor.export_key.take());
             }
         }
+        if CALLBACK_FAILED.get() {
+            end_capture(hwnd);
+            CALLBACK_FAILED.set(false);
+            show_error("The editor encountered an error. Capture cancelled.".into());
+            continue;
+        }
         if let Some(key) = export_key {
-            let crop = match SCREEN.with(|state| state.borrow().as_ref().unwrap().crop()) {
+            let crop = match SCREEN.with(|state| state.borrow().as_ref().map_or(Ok(None),|s|s.crop())) {
                 Ok(crop)=>crop,
                 Err(err)=>{show_error(err);continue;}
             };
@@ -528,6 +597,7 @@ unsafe fn run() -> Result<()> {
             }
         }
     }
+    end_capture(hwnd);
     drop(tray);
     if IsWindow(hwnd) != 0 { DestroyWindow(hwnd); }
     SCREEN.with(|state| state.borrow_mut().take());
@@ -540,11 +610,13 @@ fn show_error(err:Box<dyn std::error::Error>) {
 }
 
 fn main() {
+    // SAFETY: The UI thread owns the complete Win32 application lifetime.
     if let Err(err)=unsafe {run()} {show_error(err);}
 }
 
 #[test]
 fn preview_and_crop_preserve_original_pixels() -> Result<()> {
+    // SAFETY: Use only synthetic pixels in owned test layers. Release the reference DC immediately.
     unsafe {
         let desktop = GetDC(null_mut());
         let original = Layer::new(desktop, 120, 120);
@@ -567,6 +639,10 @@ fn preview_and_crop_preserve_original_pixels() -> Result<()> {
         let outside = GetPixel(preview.dc, 20, 90);
         assert!(outside > 0 && outside < 0xffffff);
         screen.area.dragging = false;
+        let valid_area=screen.area;
+        screen.area.start=(i32::MIN,i32::MAX);
+        assert!(screen.crop().is_err());
+        screen.area=valid_area;
         let (w, h, pixels) = screen.crop()?.unwrap();
         assert_eq!((w, h), (20, 20));
         assert_eq!(&pixels[840..844], &[17, 34, 51, 255]);
@@ -576,7 +652,7 @@ fn preview_and_crop_preserve_original_pixels() -> Result<()> {
         let with_pointer = screen.crop()?.unwrap().2;
         assert_ne!(with_pointer, pixels);
         screen.present(preview.dc, screen.area.bounds());
-        for (i, rgba) in with_pointer.chunks_exact(4).enumerate() {
+        for (i, rgba) in with_pointer.as_chunks::<4>().0.iter().enumerate() {
             let rgb = GetPixel(preview.dc,50+(i%20) as i32,50+(i/20) as i32);
             assert_eq!(&rgb.to_le_bytes()[..3], &rgba[..3]);
         }

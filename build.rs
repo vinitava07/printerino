@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use std::{env, path::PathBuf, process::Command};
 fn main() {
     println!("cargo:rerun-if-changed=app.rc");

@@ -19,3 +19,6 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 [dev-dependencies]
 png = "0.17"
 clipboard-win = "5.5"
+
+[profile.release]
+overflow-checks = true
