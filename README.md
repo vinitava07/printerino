@@ -1,0 +1,2 @@
+# printerino
+cansei do lightshot
