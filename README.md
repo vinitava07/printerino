@@ -1,5 +1,7 @@
 # Printerino
 
+> cansei do lightshot
+
 A local screenshot editor for Windows 10 (1703 or newer) and Windows 11.
 Launch target/release/printerino.exe once. Printerino stays in the Windows system tray.
 Press Print Screen or click the tray icon to capture, then drag to select a region.
