@@ -9,6 +9,7 @@ use windows_sys::Win32::{
 };
 
 mod storage;
+mod resize;
 mod startup;
 mod tray;
 mod editor;
@@ -244,7 +245,12 @@ impl Screen {
         let label = if w > 0 && h > 0 {
             let mut border = r;
             InflateRect(&mut border, 1, 1);
-            FrameRect(target, &border, GetStockObject(WHITE_BRUSH) as HBRUSH);
+            // SAFETY: Only the preview DC receives these bounded outlines. Its
+            // clip excludes the crop interior and all guides are stack values.
+            let guides = resize::guides(r, self.editor.dpi()).filter(|_| !self.area.dragging);
+            for outline in std::iter::once(border).chain(guides) {
+                FrameRect(target, &outline, GetStockObject(WHITE_BRUSH) as HBRUSH);
+            }
             let mouse = if !self.editor.show_pointer { "OFF" } else if self.pointer.is_none() { "unavailable" } else { "ON" };
             if let Some(hint) = self.editor.hint() {
                 format!("  {hint}    |    Mouse {mouse}    |    {w} × {h} px  ")
@@ -356,6 +362,15 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             }));
             EndPaint(hwnd,&paint);
             if let Err(payload)=painted {std::panic::resume_unwind(payload);}
+        }
+        WM_CAPTURECHANGED => {
+            SCREEN.with(|state| {
+                if let Ok(mut state)=state.try_borrow_mut() {
+                    if let Some(s)=state.as_mut() {
+                        s.editor.release_drag(&mut s.area);
+                    }
+                }
+            });
         }
         WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP => {
             if msg == WM_LBUTTONDOWN { SetCapture(hwnd); }
@@ -524,6 +539,9 @@ unsafe fn run() -> Result<()> {
         0,0,1,1,null_mut(),null_mut(),class.hInstance,null_mut());
     if hwnd.is_null() {return Err(std::io::Error::last_os_error().into());}
     let mut tray=tray::Tray::new(hwnd,class.hInstance)?;
+    if let Err(err)=startup::repair() {
+        show_error(format!("Could not update Start with Windows. {err}").into());
+    }
     if !tray.registered {tray.warn();}
     let mut msg: MSG = zeroed();
     loop {

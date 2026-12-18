@@ -108,6 +108,22 @@ impl Style {
     }
 }
 
+pub fn anchor_inside(x:i32,y:i32,r:RECT)->bool {
+    (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y)
+}
+
+pub fn grip(x:i32,y:i32,r:RECT)->RECT {
+    let mut left=x;
+    let mut top=y-17;
+    if top<r.top && x>=r.left+30 {
+        left=x-30;
+        top=y;
+    }
+    left=left.clamp(r.left,(r.right-24).max(r.left));
+    top=top.clamp(r.top,(r.bottom-14).max(r.top));
+    RECT{left,top,right:left+24,bottom:top+14}
+}
+
 impl Label {
     fn valid(&self) -> bool {
         self.text.is_char_boundary(self.pos) && self.text.is_char_boundary(self.anchor)
@@ -270,7 +286,7 @@ impl Label {
         }
     }
 
-    pub unsafe fn draw(&self, dc:HDC, x:i32, mut y:i32, color:u32, guide:bool, active:bool) -> bool {
+    pub unsafe fn draw(&self, dc:HDC, x:i32, mut y:i32, color:u32, guide:Option<RECT>, active:bool) -> bool {
         // SAFETY: Render only valid UTF-8 selections, with initialized metrics,
         // bounded line counts and a font owned for this draw call.
         if !self.valid() {return false;}
@@ -287,32 +303,36 @@ impl Label {
             return false;
         }
         let mut ok=true;
-        if guide {
+        if let Some(handle)=guide {
             let mut width = 14;
             let mut bottom = y;
             for line in self.text.split('\n') {
                 width = width.max(Self::width(dc,line));
                 bottom += metrics.tmHeight;
             }
-            let mut rect = RECT { left:x-5, top:y-3, right:x+width+6, bottom:bottom+3 };
+            let rect = RECT { left:x-5, top:y-3, right:x+width+6, bottom:bottom+3 };
             let saved = SaveDC(dc);
             if saved==0 {SelectObject(dc,old); DeleteObject(font);return false;}
-            if active {
-                let brush = GetStockObject(DC_BRUSH);
-                SetDCBrushColor(dc, 0x52301a);
-                FrameRect(dc, &rect, brush);
-                InflateRect(&mut rect,-1,-1);
-                SetDCBrushColor(dc, 0xffc53a);
-                FrameRect(dc, &rect, brush);
-            } else {
-                let pen = CreatePen(PS_DOT, 1, 0xffede0);
-                let prev = SelectObject(dc,pen);
-                SelectObject(dc, GetStockObject(NULL_BRUSH));
-                SetBkMode(dc, OPAQUE as i32);
-                SetBkColor(dc, 0x715849);
-                Rectangle(dc,rect.left,rect.top,rect.right,rect.bottom);
-                SelectObject(dc,prev);
-                DeleteObject(pen);
+            // SAFETY: Both outlines use the existing saved, clipped preview DC.
+            // No handle geometry reaches the export path.
+            for (mut rect,solid) in [(rect,active),(handle,true)] {
+                if solid {
+                    let brush = GetStockObject(DC_BRUSH);
+                    SetDCBrushColor(dc, 0x52301a);
+                    FrameRect(dc, &rect, brush);
+                    InflateRect(&mut rect,-1,-1);
+                    SetDCBrushColor(dc, 0xffc53a);
+                    FrameRect(dc, &rect, brush);
+                } else {
+                    let pen = CreatePen(PS_DOT, 1, 0xffede0);
+                    let prev = SelectObject(dc,pen);
+                    SelectObject(dc, GetStockObject(NULL_BRUSH));
+                    SetBkMode(dc, OPAQUE as i32);
+                    SetBkColor(dc, 0x715849);
+                    Rectangle(dc,rect.left,rect.top,rect.right,rect.bottom);
+                    SelectObject(dc,prev);
+                    DeleteObject(pen);
+                }
             }
             RestoreDC(dc,saved);
         }

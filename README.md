@@ -25,9 +25,19 @@ No installer is required. Right-click the tray icon and select **Start with Wind
 to launch Printerino in the background when you sign in to your Windows account.
 Select it again to disable startup. This changes only the Printerino entry under
 `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`.
-Turn it off before moving or deleting the executable. After moving it, launch
-the new copy and enable startup again. If Windows has disabled the startup item,
-check Task Manager → Startup apps.
+To update, quit Printerino from the tray and open the new executable once
+before your next sign-in. The old folder can be removed first. If startup was
+enabled, Printerino updates its saved path even when the folder and executable
+name both change. If startup was off, it stays off. Windows startup controls
+in Task Manager remain separate. Disable startup before uninstalling permanently.
+
+## Adjusting a selection
+
+Drag an edge or corner to resize the crop. Annotations stay in place and are
+clipped to the new bounds. Expand the crop to reveal them again. With the text
+tool (T), drag the small blue handle above or beside a text box to move it.
+Drag inside the text to select characters. Ctrl+Z undoes a move. The guides
+only appear in the editor.
 
 ## Mouse pointer
 

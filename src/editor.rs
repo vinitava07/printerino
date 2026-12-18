@@ -1,4 +1,5 @@
 use super::*;
+use resize::{Direction, Resize};
 
 type Pos = (i32, i32);
 const COLORS: [u32; 6] = [0x4040ff, 0x23daff, 0x69de28, 0xff8020, 0xffffff, 0x000000];
@@ -33,6 +34,8 @@ pub(super) unsafe fn rounded(dc:HDC, x:i32, y:i32, w:i32, h:i32, radius:i32, col
 }
 #[derive(Default)]
 pub struct Editor {
+    resizing: Option<Resize>,
+    moving: Option<TextDrag>,
     dpi: u32,
     pressed: Option<usize>,
     pub export_key: Option<u16>,
@@ -51,9 +54,17 @@ pub struct Editor {
 }
 
 enum Change {
+    Moved(usize, Pos),
     Added,
     Edited(usize, Stroke),
     Removed(usize, Stroke),
+}
+
+#[derive(Clone, Copy)]
+struct TextDrag {
+    index: usize,
+    origin: Pos,
+    anchor: Pos,
 }
 
 #[derive(Clone)]
@@ -65,6 +76,33 @@ struct Stroke {
 }
 
 impl Editor {
+    pub fn dpi(&self) -> u32 { self.dpi }
+
+    fn grip_at(&self, r: RECT, p: Pos) -> Option<usize> {
+        if self.tool != 6 || !(r.left..r.right).contains(&p.0) || !(r.top..r.bottom).contains(&p.1) {
+            return None;
+        }
+        self.strokes.iter().rposition(|stroke| {
+            let Some(label) = &stroke.label else {return false};
+            let Some(&(x,y)) = stroke.points.first() else {return false};
+            if !lettering::anchor_inside(x,y,r) {return false;}
+            let g = lettering::grip(x,y,r);
+            !label.text.is_empty() && (g.left..g.right).contains(&p.0) && (g.top..g.bottom).contains(&p.1)
+        })
+    }
+
+    pub fn release_drag(&mut self, area: &mut Area) {
+        if let Some(drag)=self.moving.take() {
+            if let Some(pos)=self.strokes.get_mut(drag.index).and_then(|s|s.points.first_mut()) {
+                *pos=drag.anchor;
+            }
+        }
+        self.resizing=None;
+        area.dragging=false;
+        self.drawing=false;
+        self.selecting=false;
+        self.pressed=None;
+    }
     pub fn with_dpi(dpi:u32) -> Self { Self {dpi:dpi.clamp(96,768),..Self::default()} }
 
     fn reserve_edit(&mut self)->bool {
@@ -99,6 +137,7 @@ impl Editor {
             return;
         }
         match self.history.pop() {
+            Some(Change::Moved(i,p)) => if let Some(pos)=self.strokes.get_mut(i).and_then(|s|s.points.first_mut()) {*pos=p;},
             Some(Change::Added) => {self.strokes.pop();}
             Some(Change::Edited(i,s)) => if let Some(dest)=self.strokes.get_mut(i) {*dest=s;},
             Some(Change::Removed(i,s)) if i<=self.strokes.len() => self.strokes.insert(i,s),
@@ -162,7 +201,7 @@ impl Editor {
     pub fn hint(&self) -> Option<&'static str> {
         self.hover.map(|i| BUTTONS[i]).or_else(|| {
             if self.active.is_some() { Some("Enter to confirm   Shift+Enter for a new line   Esc to cancel") }
-            else if self.tool == 6 { Some("Click to type or edit   |   Click the font name to switch fonts") }
+            else if self.tool == 6 { Some("Click to type or edit   |   Drag the blue handle to move text") }
             else { None }
         })
     }
@@ -174,19 +213,31 @@ impl Editor {
         let (x,y,scale) = self.layout(r,width,height);
         let (dx,dy) = ((p.0-x)*96/scale, (p.1-y)*96/scale);
         let selected = !area.dragging && r.left < r.right && r.top < r.bottom;
-        // SAFETY: LoadCursorW only receives shared system cursor identifiers.
         let over_bar = selected && !self.hidden && (0..WIDTH).contains(&dx)
             && (0..HEIGHT).contains(&dy);
         let inside = (r.left..r.right).contains(&p.0) && (r.top..r.bottom).contains(&p.1);
-        if selected && !self.hidden && self.tool == 6 && (0..472).contains(&dx)
-            && (TEXT_Y..TEXT_Y+46).contains(&dy) { return unsafe { LoadCursorW(null_mut(), IDC_HAND) }; }
-        if inside && selected && !over_bar && self.tool == 6 {
-            return unsafe { LoadCursorW(null_mut(), IDC_IBEAM) };
-        }
-        if self.drawing || (selected && !over_bar && self.tool != 0 && inside) {
-            return pencil;
-        }
-        unsafe { LoadCursorW(null_mut(), if over_bar { IDC_HAND } else { IDC_CROSS }) }
+        let controls = selected && !self.hidden && self.tool == 6 && (0..472).contains(&dx)
+            && (TEXT_Y..TEXT_Y+46).contains(&dy);
+        let edge = self.resizing.or_else(|| {
+            if selected { Resize::hit(r,p,self.dpi,self.tool!=0) } else { None }
+        });
+        let cursor = if self.drawing {return pencil}
+            else if self.moving.is_some() {IDC_SIZEALL}
+            else if self.selecting {IDC_IBEAM}
+            else if over_bar || controls {IDC_HAND}
+            else if selected && self.grip_at(r,p).is_some() {IDC_SIZEALL}
+            else if let Some(edge)=edge {
+                match edge.direction() {
+                    Direction::Horizontal=>IDC_SIZEWE,
+                    Direction::Vertical=>IDC_SIZENS,
+                    Direction::DownRight=>IDC_SIZENWSE,
+                    Direction::UpRight=>IDC_SIZENESW,
+                }
+            } else if inside && selected && self.tool==6 {IDC_IBEAM}
+            else if inside && selected && self.tool!=0 {return pencil}
+            else {IDC_CROSS};
+        // SAFETY: Only shared system cursor identifiers are passed to Windows.
+        unsafe { LoadCursorW(null_mut(),cursor) }
     }
 
     fn layout(&self,r:RECT,width:i32,height:i32) -> (i32,i32,i32) {
@@ -201,6 +252,7 @@ impl Editor {
     }
 
     pub fn key(&mut self, key: u16, ctrl: bool, shift: bool) -> bool {
+        if self.moving.is_some() || self.resizing.is_some() {return key!=VK_ESCAPE;}
         if self.drawing { return false; }
         if key == VK_M && (ctrl || self.active.is_none()) {
             self.show_pointer = !self.show_pointer;
@@ -237,8 +289,27 @@ impl Editor {
     }
 
     pub fn pointer(&mut self, area: &mut Area, width: i32, height: i32, p: Pos, msg: u32) -> bool {
+        if msg==WM_LBUTTONDOWN {
+            self.release_drag(area);
+            self.export_key=None;
+        }
         let r = area.bounds();
-        if msg==WM_LBUTTONDOWN {self.drawing=false;self.selecting=false;self.export_key=None;}
+        if let Some(edge)=self.resizing {
+            edge.update(area,p,width,height,msg!=WM_LBUTTONUP);
+            if msg==WM_LBUTTONUP {self.resizing=None;}
+            return true;
+        }
+        if let Some(drag)=self.moving {
+            if let Some(pos)=self.strokes.get_mut(drag.index).and_then(|s|s.points.first_mut()) {
+                *pos=((drag.anchor.0+p.0-drag.origin.0).clamp(r.left,(r.right-16).max(r.left)),
+                      (drag.anchor.1+p.1-drag.origin.1).clamp(r.top,(r.bottom-16).max(r.top)));
+                if msg==WM_LBUTTONUP && *pos!=drag.anchor {
+                    self.history.push(Change::Moved(drag.index,drag.anchor));
+                }
+            }
+            if msg==WM_LBUTTONUP {self.moving=None;}
+            return true;
+        }
         let selected = r.right > r.left && r.bottom > r.top;
         let (x,y,scale) = self.layout(r,width,height);
         let (dx,dy) = ((p.0-x)*96/scale, (p.1-y)*96/scale);
@@ -280,6 +351,20 @@ impl Editor {
                     }
                     None => {}
                 }
+                return true;
+            }
+            if self.grip_at(r,p).is_some() {
+                self.finish();
+                if let Some(index)=self.grip_at(r,p) {
+                    if self.history.len()<4096 && self.history.try_reserve(1).is_ok() {
+                        self.moving=Some(TextDrag{index,origin:p,anchor:self.strokes[index].points[0]});
+                    }
+                }
+                return true;
+            }
+            if let Some(edge)=Resize::hit(r,p,self.dpi,self.tool!=0) {
+                self.resizing=Some(edge);
+                area.dragging=true;
                 return true;
             }
             if self.tool == 0 || !selected {
@@ -465,7 +550,8 @@ impl Editor {
             if !ok {break;}
             let (Some(&(x,y)),Some(&(u,v)))=(s.points.first(),s.points.last()) else {ok=false;break;};
             if let Some(label) = &s.label {
-                ok=label.draw(dc,x,y,s.color,preview && self.tool == 6,preview && self.active == Some(index));
+                let guide=(preview && self.tool==6 && lettering::anchor_inside(x,y,r)).then(||lettering::grip(x,y,r));
+                ok=label.draw(dc,x,y,s.color,guide,preview && self.active == Some(index));
                 continue;
             }
             let pen = CreatePen(PS_SOLID, 3, s.color);
@@ -683,4 +769,28 @@ fn interrupted_drag_and_missing_selection_do_not_panic() {
     assert!(!editor.input('a'));
     assert!(editor.key(VK_RETURN,false,false));
     assert!(editor.active.is_none());
+}
+
+#[test]
+fn moving_text_is_independent_and_undoable_after_resize() {
+    let mut e=Editor::default();
+    let mut area=Area{start:(100,100),end:(600,400),dragging:false};
+    e.key(VK_T,false,false);
+    for (p,c) in [((150,160),'A'),((310,240),'B')] {
+        e.text_click(p,false);
+        e.input(c);
+        e.finish();
+    }
+    for (p,msg) in [((155,150),WM_LBUTTONDOWN),((195,170),WM_MOUSEMOVE),((205,180),WM_LBUTTONUP)] {
+        e.pointer(&mut area,900,700,p,msg);
+    }
+    assert_eq!(e.strokes[0].points,[(200,190)]);
+    assert_eq!(e.strokes[1].points,[(310,240)]);
+    e.pointer(&mut area,900,700,(100,100),WM_LBUTTONDOWN);
+    e.pointer(&mut area,900,700,(80,70),WM_LBUTTONUP);
+    assert_eq!(area.start,(80,70));
+    assert_eq!(e.strokes[0].points,[(200,190)]);
+    e.key(VK_Z,true,false);
+    assert_eq!(e.strokes[0].points,[(150,160)]);
+    assert_eq!(e.strokes.len(),2);
 }

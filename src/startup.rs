@@ -22,7 +22,7 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
-pub fn enabled() -> io::Result<bool> {
+fn registered_command() -> io::Result<Option<Vec<u16>>> {
     let mut data = [0u16; 261];
     let mut bytes = std::mem::size_of_val(&data) as u32;
     // SAFETY: Both terminated names and the writable buffer live through the call.
@@ -39,21 +39,63 @@ pub fn enabled() -> io::Result<bool> {
         )
     };
     match code {
-        ERROR_FILE_NOT_FOUND => Ok(false),
-        ERROR_SUCCESS => matches_command(&data, bytes, &command(&std::env::current_exe()?)?),
+        ERROR_FILE_NOT_FOUND => Ok(None),
+        ERROR_SUCCESS => Ok(Some(checked_units(&data, bytes)?.to_vec())),
         _ => Err(io::Error::from_raw_os_error(code as i32)),
     }
 }
 
-fn matches_command(data: &[u16], bytes: u32, expected: &[u16]) -> io::Result<bool> {
+fn checked_units(data: &[u16], bytes: u32) -> io::Result<&[u16]> {
     let count = bytes as usize / 2;
-    if !bytes.is_multiple_of(2) || count == 0 || count > data.len() || data[count - 1] != 0 {
+    if !bytes.is_multiple_of(2)
+        || count == 0
+        || count > data.len()
+        || data[count - 1] != 0
+        || data[..count - 1].contains(&0)
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Malformed startup entry",
         ));
     }
-    Ok(data[..count] == *expected)
+    Ok(&data[..count])
+}
+
+pub fn enabled() -> io::Result<bool> {
+    let Some(saved) = registered_command()? else {
+        return Ok(false);
+    };
+    Ok(saved == command(&std::env::current_exe()?)?)
+}
+
+// Only migrate the single quoted executable format written by Printerino.
+// Never execute, open or require the old path to still exist.
+fn needs_repair(saved: Option<&[u16]>, current: &Path) -> io::Result<bool> {
+    use std::os::windows::ffi::OsStringExt;
+    let Some(saved) = saved else { return Ok(false) };
+    let [34, path @ .., 34, 0] = saved else {
+        return Ok(false);
+    };
+    if path.contains(&34) || path.contains(&0) {
+        return Ok(false);
+    }
+    let old = std::path::PathBuf::from(std::ffi::OsString::from_wide(path));
+    if !old.is_absolute()
+        || !old
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return Ok(false);
+    }
+    Ok(saved != command(current)?)
+}
+
+pub fn repair() -> io::Result<()> {
+    let saved = registered_command()?;
+    if needs_repair(saved.as_deref(), &std::env::current_exe()?)? {
+        set(true)?;
+    }
+    Ok(())
 }
 
 pub fn set(enable: bool) -> io::Result<()> {
@@ -96,8 +138,36 @@ fn startup_command_handles_spaces_and_unicode() {
 #[test]
 fn registry_lengths_must_match_the_buffer() {
     for bytes in [0, 1, 3, 6, u32::MAX] {
-        assert!(matches_command(&[65, 0], bytes, &[65, 0]).is_err());
+        assert!(checked_units(&[65, 0], bytes).is_err());
     }
-    assert!(matches_command(&[65, 66], 4, &[65, 0]).is_err());
-    assert!(matches_command(&[65, 0], 4, &[65, 0]).unwrap());
+    assert!(checked_units(&[65, 66], 4).is_err());
+    assert!(checked_units(&[65, 0, 0], 6).is_err());
+    assert_eq!(checked_units(&[65, 0], 4).unwrap(), &[65, 0]);
+}
+
+#[test]
+fn startup_migration_preserves_opt_in_and_handles_renames() {
+    let current = Path::new(r"D:\Apps de João\Printerino 2.exe");
+    assert!(!needs_repair(None, current).unwrap());
+    assert!(!needs_repair(Some(&command(current).unwrap()), current).unwrap());
+    for old in [
+        r"C:\Old\printerino.exe",
+        r"D:\Apps de João\Old.EXE",
+        r"C:\Old\Printerino 2.exe",
+    ] {
+        assert!(needs_repair(Some(&command(Path::new(old)).unwrap()), current).unwrap());
+    }
+    for custom in [
+        r#""C:\Old\app.exe" --custom"#,
+        r#""relative.exe""#,
+        r#""C:\run.cmd""#,
+        "",
+    ] {
+        assert!(!needs_repair(Some(&wide(custom)), current).unwrap());
+    }
+    assert!(needs_repair(
+        Some(&command(current).unwrap()),
+        Path::new(&"x".repeat(261))
+    )
+    .is_err());
 }
