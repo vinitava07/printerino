@@ -33,7 +33,8 @@ in Task Manager remain separate. Disable startup before uninstalling permanently
 
 ## Adjusting a selection
 
-Drag an edge or corner to resize the crop. Annotations stay in place and are
+Choose Select (0) and drag inside the crop to move it. Drag outside to start a
+new selection. Drag an edge or corner to resize. Annotations stay in place and are
 clipped to the new bounds. Expand the crop to reveal them again. With the text
 tool (T), drag the small blue handle above or beside a text box to move it.
 Drag inside the text to select characters. Ctrl+Z undoes a move. The guides

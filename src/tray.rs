@@ -5,14 +5,37 @@ pub const CAPTURE:u32=WM_APP+1;
 pub const END:u32=WM_APP+2;
 pub const EVENT:u32=WM_APP+3;
 const HOTKEY:i32=1;
-const ICON_ID:u32=101;
+const GHOST: u16 = 101;
+const LAST_ICON: u16 = 105;
+
+fn next_tray_icon() -> u16 {
+    let Some(root) = std::env::var_os("LOCALAPPDATA") else { return GHOST };
+    let folder = std::path::PathBuf::from(root).join("Printerino");
+    if !folder.is_absolute() || std::fs::create_dir_all(&folder).is_err() {
+        return GHOST;
+    }
+    let path = folder.join("next-icon");
+    let mut bytes = [0; 2];
+    let current = std::fs::File::open(&path)
+        .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut bytes))
+        .map(|_| u16::from_le_bytes(bytes))
+        .ok()
+        .filter(|id| (GHOST..=LAST_ICON).contains(id))
+        .unwrap_or(GHOST);
+    let next = if current == LAST_ICON { GHOST } else { current + 1 };
+    if storage::save(&path, &next.to_le_bytes()).is_err() {
+        return GHOST;
+    }
+    current
+}
 
 fn wide(s:&str)->Vec<u16> { s.encode_utf16().chain([0]).collect() }
 
 pub unsafe fn icon(instance:HINSTANCE, small:bool)->HICON {
     // SAFETY: The integer resource ID fits in a WORD. LR_SHARED retains ownership in Windows.
     let size=GetSystemMetrics(if small {SM_CXSMICON} else {SM_CXICON});
-    LoadImageW(instance,ICON_ID as *const u16,IMAGE_ICON,size,size,LR_SHARED)
+    let resource = if small { next_tray_icon() } else { GHOST };
+    LoadImageW(instance,resource as *const u16,IMAGE_ICON,size,size,LR_SHARED)
 }
 
 pub unsafe fn restart_message()->u32 {

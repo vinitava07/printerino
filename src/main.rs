@@ -243,13 +243,11 @@ impl Screen {
         }
         BitBlt(target, 0, 0, self.width, self.height, self.background.dc, 0, 0, SRCCOPY);
         let label = if w > 0 && h > 0 {
-            let mut border = r;
-            InflateRect(&mut border, 1, 1);
             // SAFETY: Only the preview DC receives these bounded outlines. Its
             // clip excludes the crop interior and all guides are stack values.
-            let guides = resize::guides(r, self.editor.dpi()).filter(|_| !self.area.dragging);
-            for outline in std::iter::once(border).chain(guides) {
-                FrameRect(target, &outline, GetStockObject(WHITE_BRUSH) as HBRUSH);
+            for (outline, dark) in resize::guides(r, self.editor.dpi(), self.area.dragging) {
+                let brush = if dark { BLACK_BRUSH } else { WHITE_BRUSH };
+                FrameRect(target, &outline, GetStockObject(brush) as HBRUSH);
             }
             let mouse = if !self.editor.show_pointer { "OFF" } else if self.pointer.is_none() { "unavailable" } else { "ON" };
             if let Some(hint) = self.editor.hint() {

@@ -229,11 +229,13 @@ impl Editor {
             else if let Some(edge)=edge {
                 match edge.direction() {
                     Direction::Horizontal=>IDC_SIZEWE,
+                    Direction::Move=>IDC_SIZEALL,
                     Direction::Vertical=>IDC_SIZENS,
                     Direction::DownRight=>IDC_SIZENWSE,
                     Direction::UpRight=>IDC_SIZENESW,
                 }
-            } else if inside && selected && self.tool==6 {IDC_IBEAM}
+            } else if inside && selected && self.tool==0 {IDC_SIZEALL}
+            else if inside && selected && self.tool==6 {IDC_IBEAM}
             else if inside && selected && self.tool!=0 {return pencil}
             else {IDC_CROSS};
         // SAFETY: Only shared system cursor identifiers are passed to Windows.
@@ -365,6 +367,11 @@ impl Editor {
             if let Some(edge)=Resize::hit(r,p,self.dpi,self.tool!=0) {
                 self.resizing=Some(edge);
                 area.dragging=true;
+                return true;
+            }
+            if self.tool == 0 && (r.left..r.right).contains(&p.0) && (r.top..r.bottom).contains(&p.1) {
+                self.resizing = Some(Resize::move_from(r, p));
+                area.dragging = true;
                 return true;
             }
             if self.tool == 0 || !selected {

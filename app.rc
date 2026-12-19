@@ -1,4 +1,8 @@
 101 ICON "assets/app.ico"
+102 ICON "assets/cat.ico"
+103 ICON "assets/camera.ico"
+104 ICON "assets/frog.ico"
+105 ICON "assets/bunny.ico"
 
 1 VERSIONINFO
 FILEVERSION PRINTERINO_VERSION
