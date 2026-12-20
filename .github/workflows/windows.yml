@@ -13,6 +13,9 @@ permissions:
 jobs:
   build:
     runs-on: windows-2025
+    env:
+      PRINTERINO_BUILD: ${{ github.run_number }}
+      PRINTERINO_ATTEMPT: ${{ github.run_attempt }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -41,7 +44,11 @@ jobs:
         shell: pwsh
         run: |
           $version = (Get-Item target/release/printerino.exe).VersionInfo.ProductVersion
-          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Missing or invalid executable version" }
+          $suffix = ".$env:PRINTERINO_BUILD"
+          if ([int]$env:PRINTERINO_ATTEMPT -gt 1) { $suffix += "+retry.$env:PRINTERINO_ATTEMPT" }
+          if ($version -notmatch ('^\d+\.\d+' + [regex]::Escape($suffix) + '$')) {
+            throw "Unexpected executable version $version for this run"
+          }
           "version=$version" >> $env:GITHUB_OUTPUT
           New-Item -ItemType Directory -Path dist/fonts -Force
           Copy-Item target/release/printerino.exe, LICENSE, NOTICE, README.md, dependencias.txt dist/

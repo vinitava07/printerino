@@ -21,6 +21,10 @@ select a successful run and download the versioned Windows x64 artifact under Ar
 Extract the ZIP to a permanent folder before launching printerino.exe.
 The archive includes a SHA-256 checksum for the executable.
 
+Windows builds use the Cargo major and minor versions and the workflow run
+number as the patch version. Run 42 produces `1.0.42`. Its second attempt
+produces `1.0.42+retry.2`. Local builds default to the Cargo version.
+
 No installer is required. Right-click the tray icon and select **Start with Windows**
 to launch Printerino in the background when you sign in to your Windows account.
 Select it again to disable startup. This changes only the Printerino entry under
