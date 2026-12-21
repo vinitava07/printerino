@@ -2,7 +2,7 @@
 
 > cansei do lightshot
 
-A local screenshot editor for Windows 10 (1703 or newer) and Windows 11.
+A local screenshot editor for Windows 10 (1703 or newer), Windows 11, Linux (X11 and Wayland), and macOS.
 Launch printerino.exe once. Printerino stays in the Windows system tray.
 Press Print Screen or click the tray icon to capture, then drag to select a region.
 Right-click the tray icon for Capture area or Quit Printerino. If the shortcut
@@ -76,6 +76,17 @@ screenshot and returns to the tray. Ctrl+X cuts and Ctrl+V pastes text.
 The app keeps the capture in memory until you copy or save it. It has no upload
 or telemetry features. Other apps can read the clipboard. For sensitive images,
 use a local folder outside cloud sync and avoid clipboard synchronization.
+
+## Linux and macOS
+
+Linux and macOS share a pure-Rust editor core (`tiny-skia` + `ab_glyph`) with the same selection, annotation, text, and export features as Windows.
+
+- **Linux (X11 and Wayland):**
+  - On **X11**, Printerino captures the desktop and mouse pointer directly via `x11rb` (with XFixes).
+  - On **Wayland**, Printerino uses the XDG Desktop Portal (`ashpd`) so your compositor prompts for capture permission. Global shortcuts are managed by your desktop environment; bind a system shortcut or click the tray icon (`ksni` StatusNotifierItem) to start a capture.
+- **macOS:**
+  - Printerino runs in the menu bar (`tray-icon`), registers `Cmd+Shift+6` as a global capture shortcut (`global-hotkey`), and captures the primary display via `xcap`.
+  - macOS requires **Screen Recording** permission in System Settings on the first capture. Unsigned builds may need to be opened via Right-click → Open.
 
 ## Build and licensing
 

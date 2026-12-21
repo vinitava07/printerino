@@ -9,9 +9,9 @@ impl Fonts {
         // SAFETY: Only bundled, immutable font bytes are passed here. Windows copies
         // the bytes synchronously and writes the count to a live u32.
         let files: [&[u8]; 3] = [
-            include_bytes!("../fonts/Lato.ttf"),
-            include_bytes!("../fonts/PTSerif.ttf"),
-            include_bytes!("../fonts/SpaceMono.ttf"),
+            include_bytes!("../../fonts/Lato.ttf"),
+            include_bytes!("../../fonts/PTSerif.ttf"),
+            include_bytes!("../../fonts/SpaceMono.ttf"),
         ];
         let mut fonts = Self(Vec::with_capacity(files.len()));
         for file in files {

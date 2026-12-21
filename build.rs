@@ -1,6 +1,11 @@
 #![forbid(unsafe_code)]
 use std::{env, path::PathBuf, process::Command};
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    // Only Windows executables embed the icon and version resource.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
     println!("cargo:rerun-if-changed=app.rc");
     println!("cargo:rerun-if-changed=assets");
     let mut out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
